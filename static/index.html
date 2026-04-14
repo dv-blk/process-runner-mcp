@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Process Runner - Log Viewer</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --surface: #161b22;
+    --border: #30363d;
+    --text: #e6edf3;
+    --text-muted: #8b949e;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --red: #f85149;
+    --yellow: #d29922;
+    --stdout-bg: transparent;
+    --stderr-bg: rgba(248, 81, 73, 0.05);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: 'SF Mono', 'Cascadia Code', 'Fira Code', 'Consolas', monospace;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  header {
+    padding: 16px 24px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  header h1 { font-size: 16px; font-weight: 600; }
+  header .status { color: var(--text-muted); font-size: 12px; }
+  .container {
+    display: flex;
+    height: calc(100vh - 53px);
+  }
+  .sidebar {
+    width: 260px;
+    min-width: 260px;
+    border-right: 1px solid var(--border);
+    overflow-y: auto;
+    padding: 12px 0;
+  }
+  .sidebar h2 {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+    padding: 0 16px 8px;
+  }
+  .process-item {
+    padding: 8px 16px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    transition: background 0.1s;
+  }
+  .process-item:hover { background: var(--surface); }
+  .process-item.active { background: var(--surface); border-left: 2px solid var(--accent); }
+  .process-item .dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .dot.running { background: var(--green); }
+  .dot.stopped { background: var(--red); }
+  .process-item .name { flex: 1; font-weight: 500; }
+  .process-item .pid { color: var(--text-muted); font-size: 11px; }
+  .main-content { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+  .toolbar {
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    background: var(--surface);
+  }
+  .toolbar button {
+    background: none;
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 4px 12px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 12px;
+    font-family: inherit;
+  }
+  .toolbar button:hover { border-color: var(--text-muted); }
+  .toolbar button.danger:hover { border-color: var(--red); color: var(--red); }
+  .toolbar .spacer { flex: 1; }
+  .toolbar label { color: var(--text-muted); font-size: 12px; display: flex; align-items: center; gap: 4px; }
+  .toolbar input[type="checkbox"] { accent-color: var(--accent); }
+  .log-container {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px 0;
+    font-size: 12px;
+  }
+  .log-line {
+    padding: 1px 16px;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+  .log-line.stderr { background: var(--stderr-bg); }
+  .log-line .ts { color: var(--text-muted); margin-right: 8px; user-select: none; }
+  .log-line .stream-tag {
+    display: inline-block;
+    width: 48px;
+    color: var(--text-muted);
+    font-size: 10px;
+    margin-right: 4px;
+    user-select: none;
+  }
+  .empty-state {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 100%;
+    color: var(--text-muted);
+    font-size: 14px;
+  }
+  .no-process { padding: 24px; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Process Runner</h1>
+  <span class="status" id="conn-status">Connecting...</span>
+</header>
+<div class="container">
+  <div class="sidebar">
+    <h2>Processes</h2>
+    <div id="process-list"></div>
+  </div>
+  <div class="main-content">
+    <div class="toolbar" id="toolbar" style="display:none">
+      <span id="selected-name" style="font-weight:600"></span>
+      <span class="spacer"></span>
+      <label><input type="checkbox" id="autoscroll" checked> Auto-scroll</label>
+      <label>
+        <select id="stream-filter" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:2px 6px;font-size:12px;font-family:inherit;">
+          <option value="all">All streams</option>
+          <option value="stdout">stdout</option>
+          <option value="stderr">stderr</option>
+        </select>
+      </label>
+      <button onclick="clearLogs()">Clear</button>
+      <button class="danger" onclick="stopSelected()">Stop</button>
+    </div>
+    <div class="log-container" id="log-container">
+      <div class="empty-state">Select a process to view logs</div>
+    </div>
+  </div>
+</div>
+<script>
+  let selectedProcess = null;
+  let eventSource = null;
+  let allLogLines = [];
+
+  async function fetchProcesses() {
+    try {
+      const res = await fetch('/api/processes');
+      const processes = await res.json();
+      renderProcessList(processes);
+      document.getElementById('conn-status').textContent = processes.length + ' process(es)';
+    } catch(e) {
+      document.getElementById('conn-status').textContent = 'Error connecting';
+    }
+  }
+
+  function renderProcessList(processes) {
+    const el = document.getElementById('process-list');
+    el.innerHTML = '';
+    if (processes.length === 0) {
+      el.innerHTML = '<div class="no-process" style="color:var(--text-muted);padding:16px">No processes running</div>';
+      return;
+    }
+    processes.forEach(p => {
+      const isRunning = p.status === 'running' || p.status.status === 'running';
+      const div = document.createElement('div');
+      div.className = 'process-item' + (selectedProcess === p.name ? ' active' : '');
+      div.innerHTML = `
+        <span class="dot ${isRunning ? 'running' : 'stopped'}"></span>
+        <span class="name">${esc(p.name)}</span>
+        <span class="pid">${p.pid ? 'PID ' + p.pid : 'stopped'}</span>
+      `;
+      div.onclick = () => selectProcess(p.name);
+      el.appendChild(div);
+    });
+  }
+
+  async function selectProcess(name) {
+    selectedProcess = name;
+    allLogLines = [];
+    document.getElementById('toolbar').style.display = 'flex';
+    document.getElementById('selected-name').textContent = name;
+
+    // Fetch existing logs
+    try {
+      const res = await fetch(`/api/processes/${encodeURIComponent(name)}/logs?lines=1000`);
+      const data = await res.json();
+      allLogLines = data.lines || [];
+      renderLogs();
+    } catch(e) { console.error(e); }
+
+    // Start SSE
+    if (eventSource) eventSource.close();
+    eventSource = new EventSource(`/api/processes/${encodeURIComponent(name)}/logs/stream`);
+    eventSource.onmessage = (e) => {
+      try {
+        const line = JSON.parse(e.data);
+        allLogLines.push(line);
+        // Trim to 10k
+        if (allLogLines.length > 10000) allLogLines = allLogLines.slice(-10000);
+        appendLogLine(line);
+      } catch(err) {}
+    };
+    eventSource.onerror = () => {};
+
+    fetchProcesses(); // refresh sidebar
+  }
+
+  function renderLogs() {
+    const container = document.getElementById('log-container');
+    const filter = document.getElementById('stream-filter').value;
+    const filtered = filter === 'all' ? allLogLines : allLogLines.filter(l => l.stream === filter);
+    container.innerHTML = '';
+    filtered.forEach(l => {
+      container.appendChild(makeLogEl(l));
+    });
+    maybeScroll();
+  }
+
+  function appendLogLine(line) {
+    const filter = document.getElementById('stream-filter').value;
+    if (filter !== 'all' && line.stream !== filter) return;
+    const container = document.getElementById('log-container');
+    container.appendChild(makeLogEl(line));
+    maybeScroll();
+  }
+
+  function makeLogEl(l) {
+    const div = document.createElement('div');
+    div.className = 'log-line' + (l.stream === 'stderr' ? ' stderr' : '');
+    const ts = l.timestamp ? new Date(l.timestamp).toLocaleTimeString('en', {hour12:false, hour:'2-digit',minute:'2-digit',second:'2-digit',fractionalSecondDigits:3}) : '';
+    div.innerHTML = `<span class="ts">${ts}</span><span class="stream-tag">${l.stream}</span>${esc(l.text)}`;
+    return div;
+  }
+
+  function maybeScroll() {
+    if (!document.getElementById('autoscroll').checked) return;
+    const c = document.getElementById('log-container');
+    c.scrollTop = c.scrollHeight;
+  }
+
+  function clearLogs() {
+    allLogLines = [];
+    document.getElementById('log-container').innerHTML = '';
+  }
+
+  async function stopSelected() {
+    if (!selectedProcess) return;
+    if (!confirm(`Stop process "${selectedProcess}"?`)) return;
+    try {
+      await fetch(`/api/processes/${encodeURIComponent(selectedProcess)}/stop`, {method:'POST'});
+      setTimeout(fetchProcesses, 500);
+    } catch(e) { alert('Failed to stop: ' + e); }
+  }
+
+  function esc(s) {
+    const d = document.createElement('span');
+    d.textContent = s;
+    return d.innerHTML;
+  }
+
+  document.getElementById('stream-filter').onchange = renderLogs;
+
+  // Poll process list
+  fetchProcesses();
+  setInterval(fetchProcesses, 3000);
+</script>
+</body>
+</html>
